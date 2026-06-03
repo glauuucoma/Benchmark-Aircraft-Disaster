@@ -4,11 +4,11 @@ from logging.handlers import RotatingFileHandler
 import os
 from datetime import datetime
 from langchain_community.document_loaders import TextLoader
-from langchain.text_splitter import MarkdownTextSplitter
+from langchain_text_splitters import MarkdownTextSplitter
 from langchain_openai import OpenAIEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_community.retrievers import BM25Retriever
-from langchain.retrievers import EnsembleRetriever
+from langchain_classic.retrievers import EnsembleRetriever
 # from langchain.schema import Document
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -17,6 +17,12 @@ import zmq
 import json
 # import time
 import numpy as np
+import sys
+
+# Manuals contain non-cp1252 chars (e.g. bullets); force UTF-8 so console/log
+# prints don't raise UnicodeEncodeError on Windows.
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 MODEL_NAME = "gpt-4o"   # for model strings see: https://platform.openai.com/docs/models
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")    # Your OpenAI API key needs to be saved as a system variable
@@ -73,7 +79,7 @@ def setup_logging():
 
     log_file = os.path.join(log_directory, f"{MODEL_NAME}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
 
-    file_handler = RotatingFileHandler(log_file, maxBytes=10*1024*1024, backupCount=5)
+    file_handler = RotatingFileHandler(log_file, maxBytes=10*1024*1024, backupCount=5, encoding='utf-8')
     file_handler.setLevel(logging.DEBUG)
 
     console_handler = logging.StreamHandler()
@@ -97,7 +103,7 @@ def load_markdown_documents(directory):
     for filename in os.listdir(directory):
         if filename.endswith('.md'):
             file_path = os.path.join(directory, filename)
-            loader = TextLoader(file_path)
+            loader = TextLoader(file_path, encoding='utf-8')
             documents.extend(loader.load())
             logger.info(f"Loaded {len(documents)} Markdown documents from {directory}")
     return documents
@@ -342,6 +348,14 @@ Flight data:
     return prompt
 
 def format_prompt_text_entry(data):
+    # include current flight data so follow-up questions reflect live values
+    if all(dr in data for dr in FLIGHT_DREFS):
+        flight_data = {dr:data[dr] for dr in FLIGHT_DREFS}
+        formatted_flight_data_message = format_flight_data(flight_data)
+        return f"""{data["message"]}
+
+Current flight data:
+{formatted_flight_data_message}"""
     return data["message"]
     
 
@@ -381,39 +395,44 @@ def main():
             socket.send("ok".encode('utf-8'))
 
         else:
-            retrieval_prompt = format_retrieval_prompt(payload)            
-            relevant_docs = retriever.get_relevant_documents(retrieval_prompt)
-            context = "\n".join([doc.page_content for doc in relevant_docs])
-            
-            # Print the context used
-            print("\nContext used:")
-            print(context)
-            print("\n" + "-"*50 + "\n")
-            
+            try:
+                retrieval_prompt = format_retrieval_prompt(payload)
+                relevant_docs = retriever.invoke(retrieval_prompt)
+                context = "\n".join([doc.page_content for doc in relevant_docs])
 
-            if payload["trigger_source"] == "text_entry":
-                prompt = format_prompt_text_entry(payload)
-                response = generate_gpt_response(client, context, prompt, CHAT_HISTORY)
-                CHAT_HISTORY.append({"role":"user", "content":payload["message"]})  # add to history after to avoid double use
-                shortened_response = shorten_gpt_response(client, response)
-                CHAT_HISTORY.append({"role":"assistant", "content": shortened_response})
-            
-            else:
-                prompt = format_prompt(payload)
-                CHAT_HISTORY = []   # this is triggerd through Query button or Master Warn/Caution, so we want to erase everything
-                response = generate_gpt_response(client, context, prompt, CHAT_HISTORY)
-                CHAT_HISTORY = [{"role":"user", "content":prompt},]     
-                shortened_response = shorten_gpt_response(client, response)
-                CHAT_HISTORY.append({"role":"assistant", "content": shortened_response})
-            
-            print(f"\nQuestion: {prompt}")
-            print(f"\nLong Answer: {response}")
-            print("-"*80)
-            print(f"\nShort Answer: {shortened_response}")
+                # Print the context used
+                print("\nContext used:")
+                print(context)
+                print("\n" + "-"*50 + "\n")
 
 
-            #  Send reply back to client
-            socket.send(shortened_response.encode('utf-8'))
+                if payload["trigger_source"] == "text_entry":
+                    prompt = format_prompt_text_entry(payload)
+                    response = generate_gpt_response(client, context, prompt, CHAT_HISTORY)
+                    CHAT_HISTORY.append({"role":"user", "content":payload["message"]})  # add to history after to avoid double use
+                    shortened_response = shorten_gpt_response(client, response)
+                    CHAT_HISTORY.append({"role":"assistant", "content": shortened_response})
+
+                else:
+                    prompt = format_prompt(payload)
+                    CHAT_HISTORY = []   # this is triggerd through Query button or Master Warn/Caution, so we want to erase everything
+                    response = generate_gpt_response(client, context, prompt, CHAT_HISTORY)
+                    CHAT_HISTORY = [{"role":"user", "content":prompt},]
+                    shortened_response = shorten_gpt_response(client, response)
+                    CHAT_HISTORY.append({"role":"assistant", "content": shortened_response})
+
+                print(f"\nQuestion: {prompt}")
+                print(f"\nLong Answer: {response}")
+                print("-"*80)
+                print(f"\nShort Answer: {shortened_response}")
+
+                #  Send reply back to client
+                socket.send(shortened_response.encode('utf-8'))
+            except Exception as e:
+                # Always reply so the X-Plane plugin doesn't hang on socket.recv(),
+                # and keep the server alive for the next request.
+                logger.error(f"Error handling request: {e}", exc_info=True)
+                socket.send(f"Relay server error: {e}".encode('utf-8'))
 
     
 if __name__ == "__main__":

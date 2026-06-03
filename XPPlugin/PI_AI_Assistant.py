@@ -88,10 +88,10 @@ class PythonInterface:
         self.font_path = './Resources/fonts/tahomabd.ttf'   # this is relative to the X-Plane home directory
         self.font_size = 20
         self.text_box_entry = ""
-        
-               
-        threading.Thread(target=self.listen).start()
-        # asyncio.create_task(self.listen_warn_caut())
+        self.dr_warn = None
+        self.dr_caut = None
+        self._pending_request = False
+        self._pending_delay = 0.0
     
     
         
@@ -105,6 +105,7 @@ class PythonInterface:
         return 'A320 LLM v1.0', 'xppython3.imgui_test', 'An LLM Interface for an Airbus A320'
 
     def XPluginEnable(self):
+        xp.registerFlightLoopCallback(self.flightLoopCallback, 0.1, 0)
         return 1
   
     def XPluginStop(self):
@@ -113,6 +114,7 @@ class PythonInterface:
         xp.clearAllMenuItems(xp.findPluginsMenu())
   
     def XPluginDisable(self):
+        xp.unregisterFlightLoopCallback(self.flightLoopCallback, 0)
         # delete any imgui_windows, clear the structure
         for x in list(self.imgui_windows):
             self.imgui_windows[x]['instance'].delete()
@@ -157,19 +159,36 @@ class PythonInterface:
 
         return
     
-    def listen(self,):
-        dataRef_WARN = xp.findDataRef('AirbusFBW/MasterWarn')
-        dataRef_CAUT = xp.findDataRef('AirbusFBW/MasterCaut')
-        
-        while True:
-            time.sleep(0.5)
-            self.master_warn = xp.getDatai(dataRef_WARN)
-            self.master_caut = xp.getDatai(dataRef_CAUT)
-            
-            # if (self.master_warn or self.master_caut) and self.state == "Armed":
-                
-            
-    
+    def flightLoopCallback(self, sinceLast, elapsedSim, counter, refCon):
+        # Runs on X-Plane's MAIN thread. Every xp.* SDK call must happen here,
+        # never from a background thread -- cross-thread SDK access crashes X-Plane 12.
+        if self.dr_warn is None:
+            self.dr_warn = xp.findDataRef('AirbusFBW/MasterWarn')
+        if self.dr_caut is None:
+            self.dr_caut = xp.findDataRef('AirbusFBW/MasterCaut')
+        if self.dr_warn is not None:
+            self.master_warn = xp.getDatai(self.dr_warn)
+        if self.dr_caut is not None:
+            self.master_caut = xp.getDatai(self.dr_caut)
+
+        # auto-trigger an LLM call on master warning/caution while armed
+        if (self.master_caut or self.master_warn) and self.state == "Armed":
+            self.state = "Active"
+            self._pending_request = True
+            self._pending_delay = 0.5  # let ECAM messages settle before reading
+
+        # dispatch a pending request: snapshot datarefs here (main thread), then
+        # hand the values to a background thread that only does the blocking zmq I/O
+        if self._pending_request:
+            if self._pending_delay > 0:
+                self._pending_delay -= sinceLast
+            else:
+                self._pending_request = False
+                ecam_values, flight_values = self._snapshot()
+                threading.Thread(target=self.llm_call,
+                                 args=(ecam_values, flight_values)).start()
+        return 0.1
+
     def paginate_text(self,text, wrap_width, page_height):
         words = text.split(' ')
         current_page = []
@@ -209,17 +228,18 @@ class PythonInterface:
             self.llm_text = self.llm_text_pages[self.curr_page]
             self.raw_llm_response = None
         
-    def llm_call(self,):
-        self.raw_llm_response = "Retrieving Response from LLM..."
-        self.state = "Active"
-        
-        time.sleep(0.5) # ECAM messages show up with a small time delay sometimes
-        
+    def _snapshot(self):
+        # Reads datarefs. MAIN THREAD ONLY (called from the flight loop callback).
         ecam_drefs = [xp.findDataRef(dr) for dr in ECAM_DREFS]
         flight_drefs = [xp.findDataRef(dr[0]) for dr in FLIGHT_DREFS]
-        # encode the master warning we got and send it along
         ecam_values = [xp.getDatas(edr) for edr in ecam_drefs]
         flight_values = [f[1](fdr) for fdr,f in zip(flight_drefs,FLIGHT_DREFS)]
+        return ecam_values, flight_values
+
+    def llm_call(self, ecam_values, flight_values):
+        # BACKGROUND THREAD: networking only -- must not call any xp.* SDK function.
+        self.raw_llm_response = "Retrieving Response from LLM..."
+        self.state = "Active"
         socket.send(json.dumps({
             "trigger_source": "alert" if (self.master_caut or self.master_warn) else "query",
             "master_warning": self.master_warn,
@@ -232,20 +252,18 @@ class PythonInterface:
         self.text_all_pages = message
         self.raw_llm_response = self.text_all_pages
 
-    def llm_call_follow_up(self,):
+    def llm_call_follow_up(self, ecam_values, flight_values):
         msg = self.text_box_entry
         print(msg)
-        # if self.raw_llm_response is None:
         self.text_all_pages = self.text_all_pages + f"\n\nQ: {msg}"
-        self.raw_llm_response = self.text_all_pages 
+        self.raw_llm_response = self.text_all_pages
         print(self.text_all_pages)
-        # else:
-        #     self.raw_llm_response += f"\n\nQ: {msg}"
-            
+
         socket.send(json.dumps({
             "trigger_source": "text_entry",
             "message": msg,
-        }).encode('utf-8'))
+        }|{dr:val for dr,val in zip(ECAM_DREFS, ecam_values)}|
+                                {dr[0]:val for dr,val in zip(FLIGHT_DREFS, flight_values)}).encode('utf-8'))
         self.text_box_entry = ""    # clear text box after submission
         message = socket.recv().decode()
         message = re.sub(r'[^\x00-\x7F]+', ' ', message).replace("**","")
@@ -259,18 +277,12 @@ class PythonInterface:
         socket.send(json.dumps({"trigger_source": "arm"}).encode("utf-8"))
         _ = socket.recv().decode()  # need to receive a message or ZMQ is unhappy
     
-    def check_master_warn_caut(self,):
-        if (self.master_caut or self.master_warn) and self.state == "Armed":
-            self.state = "Active"
-            threading.Thread(target=self.llm_call).start()
-            # asyncio.create_task(self.llm_call())
-    
     def query(self,):
         self.state = "Active"
         self.text_all_pages = ""
         self.llm_text_pages = ["",]
-        threading.Thread(target=self.llm_call).start()
-        # asyncio.create_task(self.llm_call())
+        self._pending_delay = 0.0
+        self._pending_request = True
         
     def clear(self,):
         self.llm_text = ""
@@ -297,7 +309,11 @@ class PythonInterface:
     
     def text_box_subm_button(self):
         self.state = "Interactive"
-        threading.Thread(target=self.llm_call_follow_up).start()
+        # snapshot live datarefs on the main thread so follow-up questions
+        # reflect current flight values, then do networking off-thread
+        ecam_values, flight_values = self._snapshot()
+        threading.Thread(target=self.llm_call_follow_up,
+                         args=(ecam_values, flight_values)).start()
     
     # this method is called every time the window is refreshed. No compute-heavy steps advised in here
     def drawWindow(self, windowID, refCon):     
@@ -308,10 +324,7 @@ class PythonInterface:
         button_width = 0.9 * self.window_width / 4
         button_height = button_width/3
         y_position = imgui.get_cursor_pos_y()
-        
-        # check the master warn/caut for each drawing cycle 
-        self.check_master_warn_caut()
-        
+
         with imgui.font(self.font):
             self.process_llm_response()
         

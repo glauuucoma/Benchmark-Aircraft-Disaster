@@ -26,8 +26,33 @@ In addition the the paper and this repository, we also released a [demo video](h
 ## General Requirements
 The entire setup is built around the following two software packages:
 
-- X-Plane 12 (We use XP12.1.2)
-- Toliss A320NEO (We use version 1.04)
+- X-Plane 12 (originally developed on XP12.1.2)
+- Toliss A320NEO (originally developed on version 1.04)
+
+> **Version compatibility note**
+>
+> The original code was validated against X-Plane 12.1.2 and the LangChain/OpenAI library versions available at release. Newer versions introduce breaking changes that this codebase has since been updated for. The fixes were validated against the following environment:
+>
+> | Component | Version |
+> |---|---|
+> | X-Plane 12 | 12.4.2 |
+> | XPPython3 | 4.7.0 (bundles Python 3.12) |
+> | Relay-server Python | 3.10 |
+> | `langchain` | 1.3.1 |
+> | `langchain-core` | 1.4.0 |
+> | `langchain-community` | 0.4.2 |
+> | `langchain-classic` | 1.0.7 |
+> | `langchain-openai` | 1.2.2 |
+> | `langchain-text-splitters` | 1.1.2 |
+> | `openai` | 2.38.0 |
+> | `faiss-cpu` | 1.14.2 |
+>
+> Key breaking changes that were addressed:
+> - **X-Plane ≥ 12.2** treats X-Plane SDK (`XPLM`) calls from non-main threads as a fatal error (previously only a warning). The plugin was refactored so all dataref access runs on the main thread via a flight-loop callback; background threads do network I/O only.
+> - **LangChain 1.x** moved `MarkdownTextSplitter` to the `langchain-text-splitters` package and `EnsembleRetriever` to `langchain-classic`, and removed `BaseRetriever.get_relevant_documents()` in favour of `.invoke()`.
+> - On **Windows**, manual files and OpenAI debug logs contain non-cp1252 characters; file/console I/O is now explicitly UTF-8.
+>
+> If you install older pinned versions of these libraries, the original upstream calls may be required instead.
 
 In our develpment, we us a combination of machines with Windows 10 and Ubuntu 22.04 and we don't observe any significant differences between the two machines. There are some important pieces of information about the Windows firewall settings which are addressed in the notes aboute ZeroMQ. Our setup is specifically tailored to the Toliss A320NEO plugin which to the best of our knowledge represents the most in-depth simulation of an A320NEO available for X-Plane at the moment. Many aspects of our work are translatable to other aircraft types and plugins, some processes such as the readout of the ECAM messages are specific to the A320 plugin we are using.
 
